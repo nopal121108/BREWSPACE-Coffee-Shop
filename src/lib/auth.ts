@@ -62,14 +62,14 @@ export function createSession(user: { id: number; username: string; role: 'admin
   // Cache in memory
   sessions.set(token, sessionData);
 
-  // Persist in SQLite database to survive worker threads and hot-reloads
+  // Safely attempt to persist in DB (if available) without crashing serverless
   try {
     db.prepare(`
       INSERT OR REPLACE INTO sessions (token, user_id, username, role, full_name, expires_at)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(token, user.id, user.username, user.role, user.full_name, expiresAt);
-  } catch (err) {
-    console.error('Failed to persist session to database:', err);
+  } catch {
+    // In serverless / Vercel, session is cryptographically signed and stored in cookie
   }
 
   return token;
@@ -78,19 +78,12 @@ export function createSession(user: { id: number; username: string; role: 'admin
 export function getSessionFromToken(token?: string | null): SessionData | null {
   if (!token) return null;
 
-  // 1. Verify token signature and timestamp
+  // 1. Verify token signature and timestamp (stateless and 100% serverless safe)
   const decoded = verifySessionToken(token);
-  if (!decoded) {
-    // Check legacy hex token in memory or DB
-    const cached = sessions.get(token);
-    if (cached) {
-      if (Date.now() > cached.expiresAt) {
-        sessions.delete(token);
-        try { db.prepare('DELETE FROM sessions WHERE token = ?').run(token); } catch (_) {}
-        return null;
-      }
-      return cached;
-    }
+  if (decoded) {
+    // Cache for current execution lifetime
+    sessions.set(token, decoded);
+    return decoded;
   }
 
   // 2. Check in-memory session cache
@@ -98,44 +91,30 @@ export function getSessionFromToken(token?: string | null): SessionData | null {
   if (cached) {
     if (Date.now() > cached.expiresAt) {
       sessions.delete(token);
-      try { db.prepare('DELETE FROM sessions WHERE token = ?').run(token); } catch (_) {}
       return null;
     }
     return cached;
   }
 
-  // 3. Fallback to SQLite DB (also checks revocation on logout)
+  // 3. Optional fallback to DB if present
   try {
     const row = db.prepare('SELECT * FROM sessions WHERE token = ?').get(token) as any;
-    if (!row) {
-      // If signed token is valid but was deleted from DB, it means user logged out!
-      return null;
+    if (row && Date.now() <= row.expires_at) {
+      const sessionData: SessionData = {
+        userId: row.user_id,
+        username: row.username,
+        role: row.role as 'admin' | 'kasir',
+        fullName: row.full_name,
+        expiresAt: row.expires_at
+      };
+      sessions.set(token, sessionData);
+      return sessionData;
     }
-
-    if (Date.now() > row.expires_at) {
-      db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
-      return null;
-    }
-
-    const sessionData: SessionData = {
-      userId: row.user_id,
-      username: row.username,
-      role: row.role as 'admin' | 'kasir',
-      fullName: row.full_name,
-      expiresAt: row.expires_at
-    };
-
-    // Re-populate in-memory cache
-    sessions.set(token, sessionData);
-    return sessionData;
-  } catch (err) {
-    console.error('Failed to query session from database:', err);
-    // If DB fails transiently, fall back to valid cryptographic token
-    if (decoded && Date.now() <= decoded.expiresAt) {
-      return decoded;
-    }
-    return null;
+  } catch {
+    // Ignore db fallback error in serverless
   }
+
+  return null;
 }
 
 export function destroySession(token?: string | null) {
@@ -172,5 +151,3 @@ export function extractSession(req: NextRequest): SessionData | null {
 
   return null;
 }
-
-

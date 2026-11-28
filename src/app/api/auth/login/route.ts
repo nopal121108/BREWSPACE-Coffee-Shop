@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { db, verifyPassword } from '@/lib/db';
+import { verifyPassword } from '@/lib/db';
 import { createSession } from '@/lib/auth';
 import { createClient } from '@/lib/supabase/server';
+import { db } from '@/lib/db';
+
+export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
   try {
@@ -34,9 +37,13 @@ export async function POST(req: NextRequest) {
       console.warn('Supabase auth lookup failed, checking local database fallback');
     }
 
-    // 2. Fallback ke database lokal jika tidak ditemukan atau jaringan offline
+    // 2. Fallback ke database lokal jika tidak ditemukan atau offline (tanpa throw jika serverless)
     if (!user) {
-      user = db.prepare('SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))').get(trimmedUsername) as any;
+      try {
+        user = db.prepare('SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))').get(trimmedUsername) as any;
+      } catch {
+        // Fallback local db lookup failed
+      }
     }
 
     if (!user) {
