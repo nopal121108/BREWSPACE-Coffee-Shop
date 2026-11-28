@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db, verifyPassword } from '@/lib/db';
 import { createSession } from '@/lib/auth';
+import { createClient } from '@/lib/supabase/server';
 
 export async function POST(req: NextRequest) {
   try {
@@ -15,8 +16,29 @@ export async function POST(req: NextRequest) {
     }
 
     const trimmedUsername = username.trim();
-    // Case-insensitive query to support Admin, admin, ADMIN, etc.
-    const user = db.prepare('SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))').get(trimmedUsername) as any;
+    let user: any = null;
+
+    // 1. Coba verifikasi user via Supabase terlebih dahulu
+    try {
+      const supabase = await createClient();
+      const { data: sbUser, error: sbError } = await supabase
+        .from('users')
+        .select('*')
+        .ilike('username', trimmedUsername)
+        .maybeSingle();
+
+      if (!sbError && sbUser) {
+        user = sbUser;
+      }
+    } catch (e) {
+      console.warn('Supabase auth lookup failed, checking local database fallback');
+    }
+
+    // 2. Fallback ke database lokal jika tidak ditemukan atau jaringan offline
+    if (!user) {
+      user = db.prepare('SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))').get(trimmedUsername) as any;
+    }
+
     if (!user) {
       return NextResponse.json(
         { success: false, error: 'Username atau kata sandi salah.' },
@@ -39,7 +61,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const token = createSession(user);
+    const sessionPayload = {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      full_name: user.full_name
+    };
+
+    const token = createSession(sessionPayload);
     const response = NextResponse.json({
       success: true,
       message: `Selamat datang kembali, ${user.full_name}!`,
@@ -52,7 +81,7 @@ export async function POST(req: NextRequest) {
       }
     });
 
-    // Set secure HTTP-only cookie with 24 hours validity
+    // Set secure HTTP-only cookie dengan masa berlaku 24 jam
     response.cookies.set('brewspace_token', token, {
       path: '/',
       maxAge: 86400,
@@ -70,5 +99,3 @@ export async function POST(req: NextRequest) {
     );
   }
 }
-
-
