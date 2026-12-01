@@ -26,6 +26,7 @@ export default function InventoryPage() {
   const [stocks, setStocks] = useState<any[]>([]);
   const [history, setHistory] = useState<StockMovement[]>([]);
   const [searchProduct, setSearchProduct] = useState('');
+  const [stockTabFilter, setStockTabFilter] = useState<'all' | 'low_stock' | 'out_of_stock' | 'in_stock'>('all');
   const [historyFilter, setHistoryFilter] = useState<'all' | 'restock' | 'adjustment' | 'sale'>('all');
 
   // Restock Modal State
@@ -202,10 +203,14 @@ export default function InventoryPage() {
   // Filtered stocks & history
   const filteredStocks = useMemo(() => {
     return stocks.filter((s) => {
+      if (stockTabFilter === 'low_stock' && s.stock_status !== 'low_stock') return false;
+      if (stockTabFilter === 'out_of_stock' && s.stock_status !== 'out_of_stock') return false;
+      if (stockTabFilter === 'in_stock' && s.stock_status !== 'in_stock') return false;
+
       const q = searchProduct.toLowerCase().trim();
       return !q || s.name.toLowerCase().includes(q) || (s.category_name && s.category_name.toLowerCase().includes(q));
     });
-  }, [stocks, searchProduct]);
+  }, [stocks, searchProduct, stockTabFilter]);
 
   const filteredHistory = useMemo(() => {
     return history.filter((h) => {
@@ -235,38 +240,47 @@ export default function InventoryPage() {
         <div className="p-8 space-y-6 max-w-7xl">
           {/* Stat Cards & Quick Action Buttons */}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="bg-white p-5 rounded-2xl border border-[#E8E0D5] shadow-xs flex items-center gap-4">
+            <button
+              onClick={() => setStockTabFilter('all')}
+              className={`text-left bg-white p-5 rounded-2xl border transition shadow-xs flex items-center gap-4 ${stockTabFilter === 'all' ? 'border-[#6F4E37] ring-2 ring-[#6F4E37]/20' : 'border-[#E8E0D5] hover:border-[#DED5C8]'}`}
+            >
               <div className="w-12 h-12 rounded-xl bg-[#F2EDE6] text-[#6F4E37] flex items-center justify-center text-xl font-bold">
                 📦
               </div>
               <div>
                 <p className="text-xs font-semibold text-[#6B645D] uppercase tracking-wider">Total Bahan / Menu</p>
                 <p className="text-2xl font-bold text-[#282522]">{stocks.length}</p>
-                <p className="text-[11px] text-[#968D84]">Terdaftar di sistem</p>
+                <p className="text-[11px] text-[#968D84]">Klik untuk semua</p>
               </div>
-            </div>
+            </button>
 
-            <div className="bg-white p-5 rounded-2xl border border-[#E8E0D5] shadow-xs flex items-center gap-4">
+            <button
+              onClick={() => setStockTabFilter(stockTabFilter === 'low_stock' ? 'all' : 'low_stock')}
+              className={`text-left bg-white p-5 rounded-2xl border transition shadow-xs flex items-center gap-4 ${stockTabFilter === 'low_stock' ? 'border-[#B78103] ring-2 ring-[#B78103]/20' : 'border-[#E8E0D5] hover:border-[#DED5C8]'}`}
+            >
               <div className={`w-12 h-12 rounded-xl flex items-center justify-center text-xl font-bold ${lowCount > 0 ? 'bg-[#FFF8E1] text-[#B78103]' : 'bg-[#EDF7EE] text-[#1B5E20]'}`}>
                 ⚠️
               </div>
               <div>
                 <p className="text-xs font-semibold text-[#6B645D] uppercase tracking-wider">Stok Menipis</p>
                 <p className={`text-2xl font-bold ${lowCount > 0 ? 'text-[#B78103]' : 'text-[#1B5E20]'}`}>{lowCount}</p>
-                <p className="text-[11px] text-[#968D84]">Mendekati batas aman</p>
+                <p className="text-[11px] text-[#968D84]">Klik filter menipis</p>
               </div>
-            </div>
+            </button>
 
-            <div className="bg-white p-5 rounded-2xl border border-[#E8E0D5] shadow-xs flex items-center gap-4">
+            <button
+              onClick={() => setStockTabFilter(stockTabFilter === 'out_of_stock' ? 'all' : 'out_of_stock')}
+              className={`text-left bg-white p-5 rounded-2xl border transition shadow-xs flex items-center gap-4 ${stockTabFilter === 'out_of_stock' ? 'border-[#C62828] ring-2 ring-[#C62828]/20' : 'border-[#E8E0D5] hover:border-[#DED5C8]'}`}
+            >
               <div className={`w-12 h-12 rounded-xl flex items-center justify-center text-xl font-bold ${outCount > 0 ? 'bg-[#FDEDEC] text-[#C62828]' : 'bg-[#EDF7EE] text-[#1B5E20]'}`}>
                 ⛔
               </div>
               <div>
                 <p className="text-xs font-semibold text-[#6B645D] uppercase tracking-wider">Stok Habis</p>
                 <p className={`text-2xl font-bold ${outCount > 0 ? 'text-[#C62828]' : 'text-[#1B5E20]'}`}>{outCount}</p>
-                <p className="text-[11px] text-[#968D84]">Perlu restock segera</p>
+                <p className="text-[11px] text-[#968D84]">Klik filter habis</p>
               </div>
-            </div>
+            </button>
 
             {/* Dua Tombol Aksi Utama */}
             <div className="bg-white p-4 rounded-2xl border border-[#E8E0D5] shadow-xs flex flex-col justify-center gap-2">

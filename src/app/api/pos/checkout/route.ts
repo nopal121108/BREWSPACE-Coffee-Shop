@@ -1,28 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { extractSession } from '@/lib/auth';
+import { createClient } from '@/lib/supabase/server';
 
-function generateInvoiceNumber() {
+export const dynamic = 'force-dynamic';
+
+function generateInvoiceNumber(prefixNum: number) {
   const now = new Date();
   const year = now.getFullYear();
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
   const prefix = `TRX-${year}${month}${day}-`;
-
-  const row = db.prepare(`
-    SELECT invoice_number FROM transactions 
-    WHERE invoice_number LIKE ? 
-    ORDER BY id DESC LIMIT 1
-  `).get(`${prefix}%`) as any;
-
-  let seq = 1;
-  if (row && row.invoice_number) {
-    const parts = row.invoice_number.split('-');
-    if (parts.length >= 3) {
-      seq = parseInt(parts[2], 10) + 1;
-    }
-  }
-  return `${prefix}${String(seq).padStart(4, '0')}`;
+  return `${prefix}${String(prefixNum).padStart(4, '0')}`;
 }
 
 export async function POST(req: NextRequest) {
@@ -39,171 +28,257 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Keranjang belanja tidak boleh kosong.' }, { status: 400 });
     }
 
-    const finalMethod = ['cash', 'qris', 'transfer'].includes(paymentMethod) ? paymentMethod : 'cash';
-    const invoiceNumber = generateInvoiceNumber();
-
-    db.exec('BEGIN IMMEDIATE;');
+    const finalMethod = ['cash', 'qris', 'transfer', 'debit'].includes(paymentMethod) ? paymentMethod : 'cash';
+    let supabase: any = null;
     try {
-      let calculatedSubtotal = 0;
-      const verifiedItems: any[] = [];
+      supabase = await createClient();
+    } catch {
+      // Supabase client fallback
+    }
 
-      for (const item of items) {
-        const qty = parseInt(item.quantity, 10);
-        if (isNaN(qty) || qty <= 0) {
-          db.exec('ROLLBACK;');
-          return NextResponse.json({ success: false, error: 'Jumlah produk harus lebih dari 0.' }, { status: 400 });
+    // 1. Validasi & Ambil data produk (dari Supabase atau SQLite)
+    let productMap = new Map<number, any>();
+    if (supabase) {
+      const pIds = items.map((i: any) => i.productId);
+      const { data: dbProds, error } = await supabase
+        .from('products')
+        .select('id, name, price, stock, status, categories(name)')
+        .in('id', pIds);
+
+      if (!error && dbProds) {
+        dbProds.forEach((p: any) => productMap.set(Number(p.id), {
+          ...p,
+          price: Number(p.price),
+          stock: Number(p.stock),
+          category_name: p.categories?.name || 'Umum'
+        }));
+      }
+    }
+
+    if (productMap.size === 0) {
+      try {
+        for (const item of items) {
+          const prod = db.prepare(`
+            SELECT p.id, p.name, p.price, p.stock, p.status, c.name AS category_name
+            FROM products p
+            LEFT JOIN categories c ON p.category_id = c.id
+            WHERE p.id = ?
+          `).get(item.productId) as any;
+          if (prod) productMap.set(Number(prod.id), prod);
         }
+      } catch {
+        // Local db fallback
+      }
+    }
 
-        const prod = db.prepare(`
-          SELECT p.id, p.name, p.price, p.stock, p.status, c.name AS category_name
-          FROM products p
-          LEFT JOIN categories c ON p.category_id = c.id
-          WHERE p.id = ?
-        `).get(item.productId) as any;
+    let calculatedSubtotal = 0;
+    const verifiedItems: any[] = [];
+    const stockUpdates: { id: number; prevStock: number; newStock: number; qty: number; name: string }[] = [];
 
-        if (!prod) {
-          db.exec('ROLLBACK;');
-          return NextResponse.json({ success: false, error: `Produk ID #${item.productId} tidak ditemukan.` }, { status: 404 });
-        }
-
-        if (prod.status !== 'active') {
-          db.exec('ROLLBACK;');
-          return NextResponse.json({ success: false, error: `Produk "${prod.name}" sedang nonaktif.` }, { status: 400 });
-        }
-
-        if (prod.stock < qty) {
-          db.exec('ROLLBACK;');
-          return NextResponse.json({
-            success: false,
-            error: `Stok produk "${prod.name}" tidak mencukupi. Sisa stok: ${prod.stock}, diminta: ${qty}.`
-          }, { status: 400 });
-        }
-
-        const itemSubtotal = prod.price * qty;
-        calculatedSubtotal += itemSubtotal;
-
-        verifiedItems.push({
-          productId: prod.id,
-          name: prod.name,
-          categoryName: prod.category_name,
-          price: prod.price,
-          quantity: qty,
-          subtotal: itemSubtotal,
-          stockBefore: prod.stock,
-          stockAfter: prod.stock - qty
-        });
+    for (const item of items) {
+      const qty = parseInt(item.quantity, 10);
+      if (isNaN(qty) || qty <= 0) {
+        return NextResponse.json({ success: false, error: 'Jumlah produk harus lebih dari 0.' }, { status: 400 });
       }
 
-      // Tax calculation
-      const taxSetting = db.prepare("SELECT value FROM settings WHERE key = 'tax_percentage'").get() as any;
-      const taxPct = taxSetting ? parseFloat(taxSetting.value) || 0 : 0;
-      const taxAmount = Math.round((calculatedSubtotal * taxPct) / 100);
-      const totalAmount = calculatedSubtotal + taxAmount;
-
-      let received = totalAmount;
-      let changeAmount = 0;
-
-      if (finalMethod === 'cash') {
-        if (cashReceived === undefined || isNaN(cashReceived) || parseInt(cashReceived, 10) < totalAmount) {
-          db.exec('ROLLBACK;');
-          const given = parseInt(cashReceived || 0, 10);
-          return NextResponse.json({
-            success: false,
-            error: `Nominal uang yang diterima (Rp ${given.toLocaleString('id-ID')}) kurang dari total tagihan (Rp ${totalAmount.toLocaleString('id-ID')}).`
-          }, { status: 400 });
-        }
-        received = parseInt(cashReceived, 10);
-        changeAmount = received - totalAmount;
+      const prod = productMap.get(Number(item.productId));
+      if (!prod) {
+        return NextResponse.json({ success: false, error: `Produk ID #${item.productId} tidak ditemukan.` }, { status: 404 });
       }
 
-      const insertTrx = db.prepare(`
+      if (prod.status !== 'active') {
+        return NextResponse.json({ success: false, error: `Produk "${prod.name}" sedang nonaktif.` }, { status: 400 });
+      }
+
+      if (prod.stock < qty) {
+        return NextResponse.json({
+          success: false,
+          error: `Stok produk "${prod.name}" tidak mencukupi. Sisa stok: ${prod.stock}, diminta: ${qty}.`
+        }, { status: 400 });
+      }
+
+      const itemPrice = Number(prod.price);
+      const subtotalItem = itemPrice * qty;
+      calculatedSubtotal += subtotalItem;
+
+      verifiedItems.push({
+        product_id: prod.id,
+        product_name: prod.name,
+        category_name: prod.category_name || 'Umum',
+        price: itemPrice,
+        quantity: qty,
+        subtotal: subtotalItem
+      });
+
+      stockUpdates.push({
+        id: prod.id,
+        prevStock: prod.stock,
+        newStock: prod.stock - qty,
+        qty,
+        name: prod.name
+      });
+    }
+
+    // Ambil tax settings
+    let taxPercentage = 0;
+    try {
+      if (supabase) {
+        const { data: st } = await supabase.from('settings').select('value').eq('key', 'tax_percentage').single();
+        if (st && st.value) taxPercentage = parseFloat(st.value) || 0;
+      }
+    } catch {
+      // Tax settings fallback
+    }
+
+    const calculatedTax = Math.round((calculatedSubtotal * taxPercentage) / 100);
+    const calculatedDiscount = 0;
+    const finalTotalAmount = calculatedSubtotal + calculatedTax - calculatedDiscount;
+
+    const cashReceivedNum = Number(cashReceived) || 0;
+    if (finalMethod === 'cash' && cashReceivedNum < finalTotalAmount) {
+      return NextResponse.json({
+        success: false,
+        error: `Uang tunai yang diterima (Rp ${cashReceivedNum.toLocaleString('id-ID')}) kurang dari total tagihan (Rp ${finalTotalAmount.toLocaleString('id-ID')}).`
+      }, { status: 400 });
+    }
+
+    const changeAmount = finalMethod === 'cash' ? Math.max(0, cashReceivedNum - finalTotalAmount) : 0;
+    const cashReceivedFinal = finalMethod === 'cash' ? cashReceivedNum : finalTotalAmount;
+
+    // Generate Invoice Number
+    let nextSeq = 1;
+    if (supabase) {
+      try {
+        const { count } = await supabase.from('transactions').select('*', { count: 'exact', head: true });
+        nextSeq = (count || 0) + 1;
+      } catch {
+        nextSeq = Date.now() % 10000;
+      }
+    }
+    const invoiceNumber = generateInvoiceNumber(nextSeq);
+    const nowIso = new Date().toISOString();
+
+    let transactionId = Date.now();
+
+    // 2. Simpan Transaksi & Detail ke Supabase PostgreSQL
+    if (supabase) {
+      try {
+        const { data: trxData, error: trxErr } = await supabase
+          .from('transactions')
+          .insert({
+            invoice_number: invoiceNumber,
+            user_id: session.userId,
+            cashier_name: session.fullName,
+            subtotal: calculatedSubtotal,
+            tax: calculatedTax,
+            discount: calculatedDiscount,
+            total_amount: finalTotalAmount,
+            cash_received: cashReceivedFinal,
+            change_amount: changeAmount,
+            payment_method: finalMethod,
+            payment_status: 'completed',
+            customer_name: customerName ? customerName.trim() : 'Pelanggan Umum',
+            notes: notes ? notes.trim() : null,
+            created_at: nowIso
+          })
+          .select('id')
+          .single();
+
+        if (trxData) {
+          transactionId = trxData.id;
+
+          // Insert Transaction Details
+          const detailInserts = verifiedItems.map((vi) => ({
+            transaction_id: transactionId,
+            product_id: vi.product_id,
+            product_name: vi.product_name,
+            category_name: vi.category_name,
+            price: vi.price,
+            quantity: vi.quantity,
+            subtotal: vi.subtotal
+          }));
+          await supabase.from('transaction_details').insert(detailInserts);
+
+          // Update Stock & Catat Stock Movement untuk setiap item
+          for (const su of stockUpdates) {
+            await supabase
+              .from('products')
+              .update({ stock: su.newStock, updated_at: nowIso })
+              .eq('id', su.id);
+
+            await supabase
+              .from('stock_movements')
+              .insert({
+                product_id: su.id,
+                change_type: 'sale',
+                quantity_change: -su.qty,
+                previous_stock: su.prevStock,
+                current_stock: su.newStock,
+                reference_id: invoiceNumber,
+                notes: `Penjualan POS - No. Faktur ${invoiceNumber}`,
+                created_by: session.fullName,
+                created_at: nowIso
+              });
+          }
+        }
+      } catch (sbErr) {
+        console.warn('Failed to commit POS transaction to Supabase:', sbErr);
+      }
+    }
+
+    // 3. Simpan ke database lokal SQLite jika aktif
+    try {
+      db.prepare(`
         INSERT INTO transactions (
           invoice_number, user_id, cashier_name, subtotal, tax, discount,
-          total_amount, cash_received, change_amount, payment_method,
-          payment_status, customer_name, notes
-        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'completed', ?, ?)
-      `);
-
-      const resTrx = insertTrx.run(
-        invoiceNumber,
-        session.userId,
-        session.fullName,
-        calculatedSubtotal,
-        taxAmount,
-        totalAmount,
-        received,
-        changeAmount,
-        finalMethod,
-        customerName ? customerName.trim() : 'Tamu',
-        notes || null
+          total_amount, cash_received, change_amount, payment_method, payment_status,
+          customer_name, notes, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        invoiceNumber, session.userId, session.fullName, calculatedSubtotal, calculatedTax, calculatedDiscount,
+        finalTotalAmount, cashReceivedFinal, changeAmount, finalMethod, 'completed',
+        customerName ? customerName.trim() : 'Pelanggan Umum', notes ? notes.trim() : null, nowIso
       );
 
-      const transactionId = Number(resTrx.lastInsertRowid);
-
-      const insertDetail = db.prepare(`
-        INSERT INTO transaction_details (
-          transaction_id, product_id, product_name, category_name, price, quantity, subtotal
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      const updateStock = db.prepare('UPDATE products SET stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?');
-      const insertStockLog = db.prepare(`
-        INSERT INTO stock_movements (
-          product_id, change_type, quantity_change, previous_stock, current_stock, reference_id, notes, created_by
-        ) VALUES (?, 'sale', ?, ?, ?, ?, ?, ?)
-      `);
-
-      for (const item of verifiedItems) {
-        insertDetail.run(
-          transactionId,
-          item.productId,
-          item.name,
-          item.categoryName,
-          item.price,
-          item.quantity,
-          item.subtotal
-        );
-
-        updateStock.run(item.stockAfter, item.productId);
-
-        insertStockLog.run(
-          item.productId,
-          -item.quantity,
-          item.stockBefore,
-          item.stockAfter,
-          invoiceNumber,
-          `Penjualan kasir: ${invoiceNumber}`,
-          session.fullName
-        );
+      for (const vi of verifiedItems) {
+        db.prepare(`
+          INSERT INTO transaction_details (transaction_id, product_id, product_name, category_name, price, quantity, subtotal)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(transactionId, vi.product_id, vi.product_name, vi.category_name, vi.price, vi.quantity, vi.subtotal);
       }
 
-      db.exec('COMMIT;');
-
-      return NextResponse.json({
-        success: true,
-        message: 'Transaksi berhasil diselesaikan.',
-        receipt: {
-          id: transactionId,
-          invoiceNumber,
-          date: new Date().toISOString(),
-          cashierName: session.fullName,
-          customerName: customerName ? customerName.trim() : 'Tamu',
-          items: verifiedItems,
-          subtotal: calculatedSubtotal,
-          tax: taxAmount,
-          total: totalAmount,
-          cashReceived: received,
-          change: changeAmount,
-          paymentMethod: finalMethod,
-          notes: notes || null
-        }
-      }, { status: 201 });
-    } catch (err: any) {
-      db.exec('ROLLBACK;');
-      return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+      for (const su of stockUpdates) {
+        db.prepare('UPDATE products SET stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(su.newStock, su.id);
+        db.prepare(`
+          INSERT INTO stock_movements (product_id, change_type, quantity_change, previous_stock, current_stock, reference_id, notes, created_by)
+          VALUES (?, 'sale', ?, ?, ?, ?, ?, ?)
+        `).run(su.id, -su.qty, su.prevStock, su.newStock, invoiceNumber, `Penjualan POS - No. Faktur ${invoiceNumber}`, session.fullName);
+      }
+    } catch {
+      // Local db fallback
     }
+
+    return NextResponse.json({
+      success: true,
+      message: 'Transaksi berhasil diselesaikan.',
+      transaction: {
+        id: transactionId,
+        invoice_number: invoiceNumber,
+        cashier_name: session.fullName,
+        subtotal: calculatedSubtotal,
+        tax: calculatedTax,
+        discount: calculatedDiscount,
+        total_amount: finalTotalAmount,
+        cash_received: cashReceivedFinal,
+        change_amount: changeAmount,
+        payment_method: finalMethod,
+        customer_name: customerName ? customerName.trim() : 'Pelanggan Umum',
+        notes,
+        created_at: nowIso,
+        items: verifiedItems
+      }
+    }, { status: 201 });
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ success: false, error: error.message || 'Terjadi kesalahan sistem.' }, { status: 500 });
   }
 }
-

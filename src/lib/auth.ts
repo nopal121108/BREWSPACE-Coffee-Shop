@@ -126,7 +126,7 @@ export function destroySession(token?: string | null) {
   }
 }
 
-export function extractSession(req: NextRequest): SessionData | null {
+export function extractSession(req: NextRequest | Request): SessionData | null {
   // 1. Authorization: Bearer <token>
   const authHeader = req.headers.get('authorization');
   if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -142,11 +142,23 @@ export function extractSession(req: NextRequest): SessionData | null {
     if (session) return session;
   }
 
-  // 3. Cookie
-  const cookieToken = req.cookies.get('brewspace_token')?.value;
-  if (cookieToken) {
-    const session = getSessionFromToken(cookieToken);
-    if (session) return session;
+  // 3. NextRequest cookies object
+  if ('cookies' in req && req.cookies && typeof (req.cookies as any).get === 'function') {
+    const cookieToken = (req.cookies as any).get('brewspace_token')?.value;
+    if (cookieToken) {
+      const session = getSessionFromToken(cookieToken);
+      if (session) return session;
+    }
+  }
+
+  // 4. Raw Cookie header fallback (works for standard Request and fetch)
+  const cookieHeader = req.headers.get('cookie');
+  if (cookieHeader) {
+    const match = cookieHeader.match(/brewspace_token=([^;]+)/);
+    if (match && match[1]) {
+      const session = getSessionFromToken(decodeURIComponent(match[1]));
+      if (session) return session;
+    }
   }
 
   return null;
