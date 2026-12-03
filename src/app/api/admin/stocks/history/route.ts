@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { db } from '@/lib/db';
 import { extractSession } from '@/lib/auth';
 import { createClient } from '@/lib/supabase/server';
 
@@ -15,72 +14,50 @@ export async function GET(req: NextRequest) {
   const product_id = searchParams.get('product_id');
 
   try {
-    // 1. Ambil histori mutasi dari Supabase PostgreSQL
-    try {
-      const supabase = await createClient();
-      let query = supabase
-        .from('stock_movements')
-        .select(`
-          id, product_id, change_type, quantity_change, previous_stock, current_stock,
-          reference_id, notes, created_by, created_at,
-          products ( id, name, image_url, categories ( name ) )
-        `)
-        .order('created_at', { ascending: false })
-        .limit(100);
+    const supabase = await createClient();
+    let query = supabase
+      .from('stock_movements')
+      .select(`
+        id, product_id, change_type, quantity_change, previous_stock, current_stock,
+        reference_id, notes, created_by, created_at,
+        products ( id, name, image_url, categories ( name ) )
+      `)
+      .order('created_at', { ascending: false })
+      .limit(100);
 
-      if (product_id) {
-        query = query.eq('product_id', product_id);
-      }
+    if (product_id) query = query.eq('product_id', product_id);
 
-      const { data: movements, error } = await query;
-      if (!error && movements) {
-        const history = movements.map((m: any) => ({
-          id: m.id,
-          product_id: m.product_id,
-          change_type: m.change_type,
-          quantity_change: m.quantity_change,
-          previous_stock: m.previous_stock,
-          current_stock: m.current_stock,
-          reference_id: m.reference_id,
-          notes: m.notes,
-          created_by: m.created_by,
-          created_at: m.created_at,
-          product_name: m.products?.name || 'Produk',
-          image_url: m.products?.image_url,
-          category_name: m.products?.categories?.name || 'Umum'
-        }));
-        return NextResponse.json({ success: true, history });
-      }
-    } catch {
-      // Supabase fallback
-    }
+    const { data: movements, error } = await query;
+    if (error) throw new Error(error.message);
 
-    // 2. Fallback SQLite jika ada
-    try {
-      let sql = `
-        SELECT sm.*, p.name AS product_name, p.image_url, c.name AS category_name
-        FROM stock_movements sm
-        LEFT JOIN products p ON sm.product_id = p.id
-        LEFT JOIN categories c ON p.category_id = c.id
-        WHERE 1=1
-      `;
-      const params: any[] = [];
-      if (product_id) {
-        sql += ' AND sm.product_id = ?';
-        params.push(product_id);
-      }
-      sql += ' ORDER BY sm.created_at DESC LIMIT 100';
+    const history = (movements || []).map((m: any) => {
+      const product = Array.isArray(m.products) ? m.products[0] : m.products;
+      const category = Array.isArray(product?.categories)
+        ? product.categories[0]
+        : product?.categories;
 
-      const history = db.prepare(sql).all(...params);
-      if (history) {
-        return NextResponse.json({ success: true, history });
-      }
-    } catch {
-      // Local db fallback
-    }
+      return {
+        id: m.id,
+        product_id: m.product_id,
+        change_type: m.change_type,
+        quantity_change: Number(m.quantity_change),
+        previous_stock: Number(m.previous_stock),
+        current_stock: Number(m.current_stock),
+        reference_id: m.reference_id,
+        notes: m.notes,
+        created_by: m.created_by,
+        created_at: m.created_at,
+        product_name: product?.name || 'Produk',
+        image_url: product?.image_url,
+        category_name: category?.name || 'Umum',
+      };
+    });
 
-    return NextResponse.json({ success: true, history: [] });
+    return NextResponse.json({ success: true, history });
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal memuat riwayat stok dari Supabase.' },
+      { status: 500 }
+    );
   }
 }

@@ -7,6 +7,8 @@ export interface SessionData {
   username: string;
   role: 'admin' | 'kasir';
   fullName: string;
+  authUid?: string;
+  email?: string;
   expiresAt: number;
 }
 
@@ -47,13 +49,22 @@ export function verifySessionToken(token: string): SessionData | null {
   }
 }
 
-export function createSession(user: { id: number; username: string; role: 'admin' | 'kasir'; full_name: string }): string {
+export function createSession(user: {
+  id: number;
+  username: string;
+  role: 'admin' | 'kasir';
+  full_name: string;
+  authUid?: string;
+  email?: string;
+}): string {
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const sessionData: SessionData = {
     userId: user.id,
     username: user.username,
     role: user.role,
     fullName: user.full_name,
+    ...(user.authUid ? { authUid: user.authUid } : {}),
+    ...(user.email ? { email: user.email } : {}),
     expiresAt
   };
 

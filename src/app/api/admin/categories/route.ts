@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { db } from '@/lib/db';
 import { extractSession } from '@/lib/auth';
+import { createClient } from '@/lib/supabase/server';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   const session = extractSession(req);
@@ -8,15 +10,34 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ success: false, error: 'Akses ditolak.' }, { status: 403 });
   }
 
-  const categories = db.prepare(`
-    SELECT c.*, COUNT(p.id) AS product_count
-    FROM categories c
-    LEFT JOIN products p ON c.id = p.category_id
-    GROUP BY c.id
-    ORDER BY c.name ASC
-  `).all();
+  try {
+    const supabase = await createClient();
+    const [categoriesRes, productsRes] = await Promise.all([
+      supabase.from('categories').select('*').order('name', { ascending: true }),
+      supabase.from('products').select('category_id'),
+    ]);
 
-  return NextResponse.json({ success: true, categories });
+    if (categoriesRes.error) throw new Error(categoriesRes.error.message);
+    if (productsRes.error) throw new Error(productsRes.error.message);
+
+    const counts = new Map<number, number>();
+    for (const p of productsRes.data || []) {
+      const key = Number((p as any).category_id);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+
+    const categories = (categoriesRes.data || []).map((c: any) => ({
+      ...c,
+      product_count: counts.get(Number(c.id)) || 0,
+    }));
+
+    return NextResponse.json({ success: true, categories });
+  } catch (error: any) {
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal memuat kategori dari Supabase.' },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -29,28 +50,57 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { name, description } = body || {};
 
-    if (!name || !name.trim()) {
+    if (!name || !String(name).trim()) {
       return NextResponse.json({ success: false, error: 'Nama kategori wajib diisi.' }, { status: 400 });
     }
 
-    const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-    const existing = db.prepare('SELECT id FROM categories WHERE slug = ?').get(slug);
+    const cleanName = String(name).trim();
+    const slug = cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+
+    const supabase = await createClient();
+    const { data: existing, error: findError } = await supabase
+      .from('categories')
+      .select('id')
+      .eq('slug', slug)
+      .limit(1)
+      .maybeSingle();
+
+    if (findError) throw new Error(findError.message);
     if (existing) {
-      return NextResponse.json({ success: false, error: 'Kategori dengan nama atau slug serupa sudah ada.' }, { status: 400 });
+      return NextResponse.json(
+        { success: false, error: 'Kategori dengan nama atau slug serupa sudah ada.' },
+        { status: 400 }
+      );
     }
 
-    const result = db.prepare(`
-      INSERT INTO categories (name, slug, description, status)
-      VALUES (?, ?, ?, 'active')
-    `).run(name.trim(), slug, description ? description.trim() : null);
+    const { data: category, error } = await supabase
+      .from('categories')
+      .insert({
+        name: cleanName,
+        slug,
+        description: description ? String(description).trim() : null,
+        status: 'active',
+      })
+      .select('*')
+      .single();
 
-    return NextResponse.json({
-      success: true,
-      message: 'Kategori berhasil ditambahkan.',
-      category: { id: Number(result.lastInsertRowid), name: name.trim(), slug, description, status: 'active' }
-    }, { status: 201 });
+    if (error) throw new Error(error.message);
+
+    return NextResponse.json(
+      {
+        success: true,
+        message: 'Kategori berhasil ditambahkan.',
+        category: { ...category, product_count: 0 },
+      },
+      { status: 201 }
+    );
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal menyimpan kategori ke Supabase.' },
+      { status: 500 }
+    );
   }
 }
-

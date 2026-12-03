@@ -30,8 +30,6 @@ export default function Sidebar({ user }: SidebarProps) {
   const handleLogout = async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
-      localStorage.removeItem('brewspace_token');
-      localStorage.removeItem('brewspace_user');
       router.push('/');
     } catch {
       router.push('/');

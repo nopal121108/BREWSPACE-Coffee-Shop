@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { createMiddlewareClient } from '@/lib/supabase/middleware';
 
 const SESSION_SECRET = process.env.SESSION_SECRET || 'brewspace_coffee_pos_secret_jwt_key_2026';
 
@@ -98,6 +99,18 @@ export async function middleware(req: NextRequest) {
   if (requiresAdmin && session && session.role !== 'admin') {
     // Redirect Kasir to POS directly
     return NextResponse.redirect(new URL('/pos', req.url));
+  }
+
+  // Refresh Supabase Auth session cookies if present
+  const hasSupabaseCookie = req.cookies.getAll().some((c) => c.name.startsWith('sb-'));
+  if (hasSupabaseCookie) {
+    try {
+      const { supabase, response } = createMiddlewareClient(req);
+      await supabase.auth.getUser();
+      return response;
+    } catch {
+      // Fall through if Supabase env is not set
+    }
   }
 
   return NextResponse.next();

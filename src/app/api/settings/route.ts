@@ -1,15 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { db } from '@/lib/db';
 import { extractSession } from '@/lib/auth';
+import { createClient } from '@/lib/supabase/server';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
-    const rows = db.prepare('SELECT key, value FROM settings').all() as any[];
+    const supabase = await createClient();
+    const { data, error } = await supabase.from('settings').select('key, value');
+
+    if (error) throw new Error(error.message);
+
     const settings: Record<string, string> = {};
-    rows.forEach(r => { settings[r.key] = r.value; });
-    return NextResponse.json({ success: true, settings });
+    for (const row of data || []) {
+      settings[(row as any).key] = String((row as any).value ?? '');
+    }
+
+    return NextResponse.json({ success: true, settings, source: 'supabase' });
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal memuat pengaturan dari Supabase.' },
+      { status: 500 }
+    );
   }
 }
 
@@ -21,22 +33,28 @@ export async function PUT(req: NextRequest) {
 
   try {
     const body = await req.json();
-    const entries = Object.entries(body || {});
-    const upsert = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    const entries = Object.entries(body || {}).filter(
+      ([key, value]) => typeof key === 'string' && key.length > 0 && value !== undefined
+    );
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      for (const [k, v] of entries) {
-        upsert.run(k, String(v));
-      }
-      db.exec('COMMIT;');
-      return NextResponse.json({ success: true, message: 'Pengaturan berhasil diperbarui.' });
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
+    if (entries.length === 0) {
+      return NextResponse.json(
+        { success: false, error: 'Tidak ada pengaturan yang dikirim.' },
+        { status: 400 }
+      );
     }
+
+    const supabase = await createClient();
+    const rows = entries.map(([key, value]) => ({ key, value: String(value) }));
+
+    const { error } = await supabase.from('settings').upsert(rows, { onConflict: 'key' });
+    if (error) throw new Error(error.message);
+
+    return NextResponse.json({ success: true, message: 'Pengaturan berhasil diperbarui.' });
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal menyimpan pengaturan ke Supabase.' },
+      { status: 500 }
+    );
   }
 }
-

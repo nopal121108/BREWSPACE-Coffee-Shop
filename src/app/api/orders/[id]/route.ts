@@ -1,60 +1,57 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
-import {
-  getOrderById,
-  updateOrderStatus,
-  cancelCustomerOrder
-} from '@/lib/orders-store';
 import { extractSession } from '@/lib/auth';
+
+export const dynamic = 'force-dynamic';
+
+function formatOrder(o: any) {
+  return {
+    id: o.id,
+    orderNumber: o.order_number,
+    customerId: o.customer_id,
+    customerName: o.customer_name,
+    tableNumber: o.table_number,
+    notes: o.notes,
+    items: o.items || [],
+    subtotal: Number(o.subtotal),
+    tax: Number(o.tax),
+    totalAmount: Number(o.total_amount),
+    status: o.status,
+    statusNotes: o.status_notes,
+    createdAt: o.created_at,
+    updatedAt: o.updated_at,
+    confirmedAt: o.confirmed_at,
+    confirmedBy: o.confirmed_by,
+    rejectedReason: o.rejected_reason,
+    cancelledAt: o.cancelled_at,
+  };
+}
 
 export async function GET(
   req: NextRequest,
-  { params }: { params: { id: string } }
+  { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const { id } = await params;
     const supabase = await createClient();
-    const { data: o, error } = await supabase
+    const { data, error } = await supabase
       .from('orders')
       .select('*')
-      .or(`id.eq.${params.id},order_number.eq.${params.id}`)
-      .single();
+      .or(`id.eq.${id},order_number.eq.${id}`)
+      .maybeSingle();
 
-    if (!error && o) {
-      const formatted = {
-        id: o.id,
-        orderNumber: o.order_number,
-        customerId: o.customer_id,
-        customerName: o.customer_name,
-        tableNumber: o.table_number,
-        notes: o.notes,
-        items: o.items || [],
-        subtotal: Number(o.subtotal),
-        tax: Number(o.tax),
-        totalAmount: Number(o.total_amount),
-        status: o.status,
-        statusNotes: o.status_notes,
-        createdAt: o.created_at,
-        updatedAt: o.updated_at,
-        confirmedAt: o.confirmed_at,
-        confirmedBy: o.confirmed_by,
-        rejectedReason: o.rejected_reason,
-        cancelledAt: o.cancelled_at
-      };
-      return NextResponse.json({ success: true, order: formatted });
-    }
-
-    // Fallback to in-memory
-    const order = getOrderById(params.id);
-    if (!order) {
+    if (error) throw new Error(error.message);
+    if (!data) {
       return NextResponse.json(
         { success: false, error: 'Pesanan tidak ditemukan.' },
         { status: 404 }
       );
     }
-    return NextResponse.json({ success: true, order });
+
+    return NextResponse.json({ success: true, order: formatOrder(data) });
   } catch (error: any) {
     return NextResponse.json(
-      { success: false, error: error.message || 'Gagal memuat detail pesanan.' },
+      { success: false, error: error?.message || 'Gagal memuat detail pesanan.' },
       { status: 500 }
     );
   }
@@ -62,23 +59,22 @@ export async function GET(
 
 export async function PATCH(
   req: NextRequest,
-  { params }: { params: { id: string } }
+  { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const { id } = await params;
     const body = await req.json();
     const { action, customerId, rejectedReason, statusNotes } = body || {};
 
     const supabase = await createClient();
-
-    // Check order from Supabase
-    const { data: o } = await supabase
+    const { data: order, error: findError } = await supabase
       .from('orders')
       .select('*')
-      .or(`id.eq.${params.id},order_number.eq.${params.id}`)
-      .single();
+      .or(`id.eq.${id},order_number.eq.${id}`)
+      .maybeSingle();
 
-    const currentOrder = o || getOrderById(params.id);
-    if (!currentOrder) {
+    if (findError) throw new Error(findError.message);
+    if (!order) {
       return NextResponse.json(
         { success: false, error: 'Pesanan tidak ditemukan.' },
         { status: 404 }
@@ -87,51 +83,54 @@ export async function PATCH(
 
     const now = new Date().toISOString();
 
-    // Customer cancellation
+    // Customer cancellation.
     if (action === 'cancel') {
-      const orderCustId = o ? o.customer_id : currentOrder.customerId;
-      const orderStatus = o ? o.status : currentOrder.status;
-
-      if (!customerId || customerId !== orderCustId) {
+      if (!customerId || customerId !== order.customer_id) {
         return NextResponse.json(
-          { success: false, error: 'Anda hanya memiliki wewenang membatalkan pesanan milik Anda sendiri.' },
+          {
+            success: false,
+            error: 'Anda hanya memiliki wewenang membatalkan pesanan milik Anda sendiri.',
+          },
+          { status: 403 }
+        );
+      }
+      if (order.status !== 'menunggu_konfirmasi') {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Pesanan tidak dapat dibatalkan karena sudah dikonfirmasi atau sedang diproses oleh kasir.',
+          },
           { status: 400 }
         );
       }
 
-      if (orderStatus !== 'menunggu_konfirmasi') {
-        return NextResponse.json(
-          { success: false, error: 'Pesanan tidak dapat dibatalkan karena sudah dikonfirmasi atau sedang diproses oleh kasir.' },
-          { status: 400 }
-        );
-      }
+      const { error } = await supabase
+        .from('orders')
+        .update({
+          status: 'dibatalkan',
+          status_notes: 'Pesanan dibatalkan oleh pelanggan.',
+          cancelled_at: now,
+          updated_at: now,
+        })
+        .eq('id', order.id);
 
-      // Update Supabase
-      if (o) {
-        await supabase
-          .from('orders')
-          .update({
-            status: 'dibatalkan',
-            status_notes: 'Pesanan dibatalkan oleh pelanggan.',
-            cancelled_at: now,
-            updated_at: now
-          })
-          .eq('id', o.id);
-      }
-
-      cancelCustomerOrder(params.id, customerId);
+      if (error) throw new Error(error.message);
 
       return NextResponse.json({
         success: true,
-        message: 'Pesanan Anda telah berhasil dibatalkan.'
+        message: 'Pesanan Anda telah berhasil dibatalkan.',
       });
     }
 
-    // Cashier / Admin operations
+    // Cashier / admin operations require an authenticated session.
     const session = extractSession(req);
-    const cashierName = session?.fullName || 'Kasir';
+    if (!session) {
+      return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
+    }
+    const cashierName = session.fullName || 'Kasir';
 
-    let targetStatus: any = null;
+    let targetStatus: string | null = null;
     let defaultNote = '';
 
     if (action === 'confirm') {
@@ -156,39 +155,33 @@ export async function PATCH(
       );
     }
 
-    if (o) {
-      const updateData: any = {
-        status: targetStatus,
-        status_notes: statusNotes || defaultNote,
-        updated_at: now
-      };
+    const updateData: Record<string, any> = {
+      status: targetStatus,
+      status_notes: statusNotes || defaultNote,
+      updated_at: now,
+    };
 
-      if (targetStatus === 'dikonfirmasi') {
-        updateData.confirmed_at = now;
-        updateData.confirmed_by = cashierName;
-      } else if (targetStatus === 'ditolak') {
-        updateData.rejected_reason = rejectedReason || 'Pesanan ditolak oleh kasir.';
-      }
-
-      await supabase
-        .from('orders')
-        .update(updateData)
-        .eq('id', o.id);
+    if (targetStatus === 'dikonfirmasi') {
+      updateData.confirmed_at = now;
+      updateData.confirmed_by = cashierName;
+    } else if (targetStatus === 'ditolak') {
+      updateData.rejected_reason = rejectedReason || 'Pesanan ditolak oleh kasir.';
     }
 
-    updateOrderStatus(params.id, targetStatus, {
-      cashierName,
-      rejectedReason,
-      statusNotes
-    });
+    const { error: updateError } = await supabase
+      .from('orders')
+      .update(updateData)
+      .eq('id', order.id);
+
+    if (updateError) throw new Error(updateError.message);
 
     return NextResponse.json({
       success: true,
-      message: `Status pesanan berhasil diperbarui menjadi ${targetStatus}.`
+      message: `Status pesanan berhasil diperbarui menjadi ${targetStatus}.`,
     });
   } catch (error: any) {
     return NextResponse.json(
-      { success: false, error: error.message || 'Gagal memperbarui status pesanan.' },
+      { success: false, error: error?.message || 'Gagal memperbarui status pesanan.' },
       { status: 500 }
     );
   }

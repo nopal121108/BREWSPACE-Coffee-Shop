@@ -73,8 +73,19 @@ export function hashPassword(password: string, salt: string | null = null) {
 }
 
 export function verifyPassword(password: string, hash: string, salt: string) {
-  const verifyHash = crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
-  return verifyHash === hash;
+  if (!password || !hash) return false;
+
+  // Standard 64-byte PBKDF2-SHA512 hex hash (128 hex characters)
+  if (/^[a-f0-9]{128}$/i.test(hash) && salt) {
+    const verifyHash = crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
+    return crypto.timingSafeEqual(Buffer.from(verifyHash, 'utf8'), Buffer.from(hash.toLowerCase(), 'utf8'));
+  }
+
+  // Fallback for legacy unhashed seeded values in Supabase users table
+  const inputBuf = Buffer.from(password, 'utf8');
+  const hashBuf = Buffer.from(hash, 'utf8');
+  if (inputBuf.length !== hashBuf.length) return false;
+  return crypto.timingSafeEqual(inputBuf, hashBuf);
 }
 
 function initTables(db: any) {

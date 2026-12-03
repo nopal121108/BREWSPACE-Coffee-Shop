@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { db } from '@/lib/db';
 import { extractSession } from '@/lib/auth';
+import { createClient } from '@/lib/supabase/server';
+
+export const dynamic = 'force-dynamic';
 
 export async function PUT(
   req: NextRequest,
@@ -13,49 +15,81 @@ export async function PUT(
 
   const resolvedParams = await Promise.resolve(context.params);
   const id = parseInt(resolvedParams.id, 10);
-
-  const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
-  if (!existing) {
-    return NextResponse.json({ success: false, error: 'Produk tidak ditemukan.' }, { status: 404 });
+  if (!Number.isFinite(id)) {
+    return NextResponse.json({ success: false, error: 'ID produk tidak valid.' }, { status: 400 });
   }
 
   try {
+    const supabase = await createClient();
+    const { data: existing, error: findError } = await supabase
+      .from('products')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (findError) throw new Error(findError.message);
+    if (!existing) {
+      return NextResponse.json({ success: false, error: 'Produk tidak ditemukan.' }, { status: 404 });
+    }
+
     const body = await req.json();
     const { name, category_id, price, stock, min_stock, description, image_url, status } = body || {};
 
-    if (!name || !name.trim()) return NextResponse.json({ success: false, error: 'Nama produk wajib diisi.' }, { status: 400 });
-    if (!category_id) return NextResponse.json({ success: false, error: 'Kategori produk wajib dipilih.' }, { status: 400 });
-    if (price === undefined || isNaN(price) || price < 0) return NextResponse.json({ success: false, error: 'Harga produk tidak valid.' }, { status: 400 });
+    if (!name || !String(name).trim()) {
+      return NextResponse.json({ success: false, error: 'Nama produk wajib diisi.' }, { status: 400 });
+    }
+    if (!category_id) {
+      return NextResponse.json({ success: false, error: 'Kategori produk wajib dipilih.' }, { status: 400 });
+    }
+    if (price === undefined || isNaN(Number(price)) || Number(price) < 0) {
+      return NextResponse.json({ success: false, error: 'Harga produk tidak valid.' }, { status: 400 });
+    }
 
-    const newPrice = parseInt(price, 10);
-    const newStock = stock !== undefined ? parseInt(stock, 10) : existing.stock;
-    const newMinStock = min_stock !== undefined ? parseInt(min_stock, 10) : existing.min_stock;
+    const oldStock = Number(existing.stock) || 0;
+    const newPrice = parseInt(String(price), 10);
+    const newStock = stock !== undefined ? parseInt(String(stock), 10) : oldStock;
+    const newMinStock =
+      min_stock !== undefined ? parseInt(String(min_stock), 10) : Number(existing.min_stock) || 5;
     const newStatus = status || existing.status;
     const newImage = image_url || existing.image_url;
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      db.prepare(`
-        UPDATE products 
-        SET category_id = ?, name = ?, description = ?, price = ?, stock = ?, min_stock = ?, image_url = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(category_id, name.trim(), description || null, newPrice, newStock, newMinStock, newImage, newStatus, id);
+    const { error: updateError } = await supabase
+      .from('products')
+      .update({
+        category_id: Number(category_id),
+        name: String(name).trim(),
+        description: description ? String(description).trim() : null,
+        price: newPrice,
+        stock: newStock,
+        min_stock: newMinStock,
+        image_url: newImage,
+        status: newStatus,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id);
 
-      if (newStock !== existing.stock) {
-        const diff = newStock - existing.stock;
-        db.prepare(`
-          INSERT INTO stock_movements (product_id, change_type, quantity_change, previous_stock, current_stock, notes, created_by)
-          VALUES (?, 'adjustment', ?, ?, ?, 'Penyesuaian Manual saat Edit Produk', ?)
-        `).run(id, diff, existing.stock, newStock, session.fullName);
+    if (updateError) throw new Error(updateError.message);
+
+    if (newStock !== oldStock) {
+      const { error: movementError } = await supabase.from('stock_movements').insert({
+        product_id: id,
+        change_type: 'adjustment',
+        quantity_change: newStock - oldStock,
+        previous_stock: oldStock,
+        current_stock: newStock,
+        notes: 'Penyesuaian Manual saat Edit Produk',
+        created_by: session.fullName,
+      });
+      if (movementError) {
+        console.warn('Product updated but stock movement failed:', movementError.message);
       }
-
-      db.exec('COMMIT;');
-      return NextResponse.json({ success: true, message: 'Produk berhasil diperbarui.' });
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
     }
+
+    return NextResponse.json({ success: true, message: 'Produk berhasil diperbarui.' });
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal memperbarui produk di Supabase.' },
+      { status: 500 }
+    );
   }
 }

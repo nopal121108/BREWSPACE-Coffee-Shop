@@ -75,11 +75,6 @@ export default function LoginPage() {
 
       showToast(`Selamat datang kembali, ${data.user.fullName}!`, 'success');
 
-      // Keep localStorage in sync for any components that reference it
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('brewspace_token', data.token);
-        localStorage.setItem('brewspace_user', JSON.stringify(data.user));
-      }
 
       // Redirect based on role
       if (data.user.role === 'admin') {

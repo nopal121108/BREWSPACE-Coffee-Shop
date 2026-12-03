@@ -29,10 +29,8 @@ export default function ProductsInfoPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('brewspace_token') : null;
-    const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
-    fetch('/api/auth/me', { headers: authHeaders })
+    fetch('/api/auth/me')
       .then((res) => res.json())
       .then((data) => {
         if (!data.success || !data.user) {
@@ -43,7 +41,7 @@ export default function ProductsInfoPage() {
       })
       .catch(() => router.push('/'));
 
-    fetch('/api/pos/products', { headers: authHeaders })
+    fetch('/api/pos/products')
       .then((r) => r.json())
       .then((d) => {
         if (d.success) {

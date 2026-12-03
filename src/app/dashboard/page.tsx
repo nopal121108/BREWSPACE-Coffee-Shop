@@ -29,10 +29,8 @@ export default function DashboardPage() {
   const [selectedReceipt, setSelectedReceipt] = useState<any>(null);
 
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('brewspace_token') : null;
-    const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
-    fetch('/api/auth/me', { headers: authHeaders })
+    fetch('/api/auth/me')
       .then((res) => res.json())
       .then((data) => {
         if (!data.success || !data.user) {
@@ -43,7 +41,7 @@ export default function DashboardPage() {
         } else {
           setUser(data.user);
           // Only admin loads stats
-          fetch('/api/admin/dashboard', { headers: authHeaders })
+          fetch('/api/admin/dashboard')
             .then((res) => res.json())
             .then((d) => {
               if (d.success) {

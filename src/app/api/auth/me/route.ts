@@ -12,7 +12,44 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    // 1. Coba verifikasi user aktif dari Supabase
+    // 1. Jika sesi memiliki Auth UID (login via Supabase Auth), cek tabel profiles dulu
+    if (session.authUid) {
+      try {
+        const supabase = await createClient();
+        for (const col of ['id', 'user_id', 'auth_uid']) {
+          const { data: profile, error: profErr } = await supabase
+            .from('profiles')
+            .select('*')
+            .eq(col, session.authUid)
+            .maybeSingle();
+
+          if (!profErr && profile) {
+            if (profile.status && profile.status !== 'active') {
+              return NextResponse.json({ success: false, error: 'Akun Anda dinonaktifkan.' }, { status: 401 });
+            }
+            return NextResponse.json({
+              success: true,
+              user: {
+                id: session.userId,
+                username: session.username,
+                fullName: profile.full_name || profile.fullName || session.fullName,
+                role: profile.role || session.role,
+                authUid: session.authUid,
+                email: session.email,
+              },
+            });
+          }
+
+          if (profErr && profErr.code !== '42703') {
+            break;
+          }
+        }
+      } catch {
+        // Profiles lookup fallback
+      }
+    }
+
+    // 2. Verifikasi user aktif dari tabel users di Supabase
     try {
       const supabase = await createClient();
       const { data: sbUser, error: sbErr } = await supabase
@@ -31,15 +68,17 @@ export async function GET(req: NextRequest) {
             id: sbUser.id,
             username: sbUser.username,
             fullName: sbUser.full_name,
-            role: sbUser.role
-          }
+            role: sbUser.role,
+            ...(session.authUid ? { authUid: session.authUid } : {}),
+            ...(session.email ? { email: session.email } : {}),
+          },
         });
       }
     } catch {
       // Supabase lookup fallback
     }
 
-    // 2. Coba cek database lokal jika bukan serverless
+    // 3. Coba cek database lokal jika bukan serverless
     try {
       const user = db.prepare('SELECT id, username, full_name, role, status FROM users WHERE id = ?').get(session.userId) as any;
       if (user) {
@@ -52,23 +91,25 @@ export async function GET(req: NextRequest) {
             id: user.id,
             username: user.username,
             fullName: user.full_name,
-            role: user.role
-          }
+            role: user.role,
+          },
         });
       }
     } catch {
       // Local db fallback
     }
 
-    // 3. Fallback aman menggunakan session kriptografis yang valid
+    // 4. Fallback aman menggunakan session kriptografis yang valid
     return NextResponse.json({
       success: true,
       user: {
         id: session.userId,
         username: session.username,
         fullName: session.fullName,
-        role: session.role
-      }
+        role: session.role,
+        ...(session.authUid ? { authUid: session.authUid } : {}),
+        ...(session.email ? { email: session.email } : {}),
+      },
     });
   } catch (error: any) {
     console.error('Error in /api/auth/me:', error);
@@ -78,8 +119,8 @@ export async function GET(req: NextRequest) {
         id: session.userId,
         username: session.username,
         fullName: session.fullName,
-        role: session.role
-      }
+        role: session.role,
+      },
     });
   }
 }

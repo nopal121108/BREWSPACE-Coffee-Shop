@@ -3,23 +3,19 @@ import { createClient } from '@/lib/supabase/server';
 import { getSupabaseEnv } from '@/lib/supabase/config';
 
 /**
- * Read-only health check endpoint to verify Supabase configuration and connectivity.
- * Does not create, alter, or query any application tables.
+ * Read-only health check endpoint to verify Supabase configuration and
+ * connectivity to both Supabase Auth and the application tables.
  */
 export async function GET() {
   try {
     const { supabaseUrl, supabaseKey } = getSupabaseEnv();
     const supabase = await createClient();
 
-    // Verify SSR client instantiation & cookie session read
     const { error: sessionError } = await supabase.auth.getSession();
 
-    // Verify live HTTP connectivity to Supabase Auth settings endpoint
     const healthRes = await fetch(`${supabaseUrl}/auth/v1/settings`, {
       method: 'GET',
-      headers: {
-        apikey: supabaseKey,
-      },
+      headers: { apikey: supabaseKey },
       cache: 'no-store',
     });
 
@@ -30,18 +26,32 @@ export async function GET() {
           configured: true,
           reachable: false,
           status: healthRes.status,
-          error: `Supabase endpoint returned HTTP ${healthRes.status}`,
+          error: `Supabase Auth endpoint returned HTTP ${healthRes.status}`,
         },
         { status: 502 }
       );
     }
 
+    const tables: Record<string, { ok: boolean; count?: number; error?: string }> = {};
+    for (const table of ['users', 'categories', 'products', 'transactions', 'stock_movements', 'settings']) {
+      const { count, error } = await supabase
+        .from(table)
+        .select('*', { count: 'exact', head: true });
+
+      tables[table] = error
+        ? { ok: false, error: error.message }
+        : { ok: true, count: count ?? 0 };
+    }
+
+    const databaseOk = Object.values(tables).every((t) => t.ok);
+
     return NextResponse.json({
-      ok: true,
+      ok: databaseOk,
       configured: true,
       reachable: true,
       projectUrl: supabaseUrl,
       sessionCheck: sessionError ? sessionError.message : 'ok',
+      database: { ok: databaseOk, tables },
     });
   } catch (error: any) {
     return NextResponse.json(

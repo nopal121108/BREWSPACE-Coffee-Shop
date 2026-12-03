@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { db } from '@/lib/db';
 import { extractSession } from '@/lib/auth';
+import { createClient } from '@/lib/supabase/server';
+
+export const dynamic = 'force-dynamic';
+
+function categoryOf(p: any) {
+  return Array.isArray(p?.categories) ? p.categories[0] : p?.categories;
+}
 
 export async function GET(req: NextRequest) {
   const session = extractSession(req);
@@ -13,31 +19,42 @@ export async function GET(req: NextRequest) {
   const status = searchParams.get('status');
   const search = searchParams.get('search');
 
-  let sql = `
-    SELECT p.*, c.name AS category_name, c.slug AS category_slug
-    FROM products p
-    LEFT JOIN categories c ON p.category_id = c.id
-    WHERE 1=1
-  `;
-  const params: any[] = [];
+  try {
+    const supabase = await createClient();
+    let query = supabase
+      .from('products')
+      .select('*, categories(id, name, slug)')
+      .order('id', { ascending: false });
 
-  if (category_id) {
-    sql += ' AND p.category_id = ?';
-    params.push(category_id);
-  }
-  if (status) {
-    sql += ' AND p.status = ?';
-    params.push(status);
-  }
-  if (search) {
-    sql += ' AND (p.name LIKE ? OR p.description LIKE ?)';
-    const s = `%${search.trim()}%`;
-    params.push(s, s);
-  }
-  sql += ' ORDER BY p.id DESC';
+    if (category_id) query = query.eq('category_id', category_id);
+    if (status) query = query.eq('status', status);
+    if (search && search.trim()) {
+      const s = search.trim().replace(/[,()%]/g, ' ').trim();
+      if (s) query = query.or(`name.ilike.%${s}%,description.ilike.%${s}%`);
+    }
 
-  const products = db.prepare(sql).all(...params);
-  return NextResponse.json({ success: true, products });
+    const { data, error } = await query;
+    if (error) throw new Error(error.message);
+
+    const products = (data || []).map((p: any) => {
+      const cat = categoryOf(p);
+      return {
+        ...p,
+        price: Number(p.price),
+        stock: Number(p.stock),
+        min_stock: Number(p.min_stock),
+        category_name: cat?.name || 'Umum',
+        category_slug: cat?.slug || 'umum',
+      };
+    });
+
+    return NextResponse.json({ success: true, products });
+  } catch (error: any) {
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal memuat produk dari Supabase.' },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -50,48 +67,62 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { name, category_id, price, stock, min_stock, description, image_url, status } = body || {};
 
-    if (!name || !name.trim()) return NextResponse.json({ success: false, error: 'Nama produk wajib diisi.' }, { status: 400 });
-    if (!category_id) return NextResponse.json({ success: false, error: 'Kategori produk wajib dipilih.' }, { status: 400 });
-    if (price === undefined || isNaN(price) || price < 0) return NextResponse.json({ success: false, error: 'Harga produk tidak valid.' }, { status: 400 });
+    if (!name || !String(name).trim()) {
+      return NextResponse.json({ success: false, error: 'Nama produk wajib diisi.' }, { status: 400 });
+    }
+    if (!category_id) {
+      return NextResponse.json({ success: false, error: 'Kategori produk wajib dipilih.' }, { status: 400 });
+    }
+    if (price === undefined || isNaN(Number(price)) || Number(price) < 0) {
+      return NextResponse.json({ success: false, error: 'Harga produk tidak valid.' }, { status: 400 });
+    }
 
-    const prodPrice = parseInt(price, 10);
-    const prodStock = parseInt(stock || 0, 10);
-    const prodMinStock = parseInt(min_stock || 5, 10);
+    const prodPrice = parseInt(String(price), 10);
+    const prodStock = parseInt(String(stock || 0), 10);
+    const prodMinStock = parseInt(String(min_stock || 5), 10);
     const prodStatus = status === 'inactive' ? 'inactive' : 'active';
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      const resProd = db.prepare(`
-        INSERT INTO products (category_id, name, description, price, stock, min_stock, image_url, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        category_id,
-        name.trim(),
-        description ? description.trim() : null,
-        prodPrice,
-        prodStock,
-        prodMinStock,
-        image_url || 'default-coffee.jpg',
-        prodStatus
-      );
+    const supabase = await createClient();
+    const { data: product, error } = await supabase
+      .from('products')
+      .insert({
+        category_id: Number(category_id),
+        name: String(name).trim(),
+        description: description ? String(description).trim() : null,
+        price: prodPrice,
+        stock: prodStock,
+        min_stock: prodMinStock,
+        image_url: image_url || 'default-coffee.jpg',
+        status: prodStatus,
+      })
+      .select('*')
+      .single();
 
-      const newProdId = Number(resProd.lastInsertRowid);
+    if (error) throw new Error(error.message);
 
-      if (prodStock > 0) {
-        db.prepare(`
-          INSERT INTO stock_movements (product_id, change_type, quantity_change, previous_stock, current_stock, notes, created_by)
-          VALUES (?, 'initial', ?, 0, ?, 'Stok Awal Produk Baru', ?)
-        `).run(newProdId, prodStock, prodStock, session.fullName);
+    if (prodStock > 0) {
+      const { error: movementError } = await supabase.from('stock_movements').insert({
+        product_id: product.id,
+        change_type: 'initial',
+        quantity_change: prodStock,
+        previous_stock: 0,
+        current_stock: prodStock,
+        notes: 'Stok Awal Produk Baru',
+        created_by: session.fullName,
+      });
+      if (movementError) {
+        console.warn('Product created but initial stock movement failed:', movementError.message);
       }
-
-      db.exec('COMMIT;');
-      return NextResponse.json({ success: true, message: 'Produk berhasil ditambahkan.', productId: newProdId }, { status: 201 });
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
     }
+
+    return NextResponse.json(
+      { success: true, message: 'Produk berhasil ditambahkan.', productId: product.id },
+      { status: 201 }
+    );
   } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { success: false, error: error?.message || 'Gagal menyimpan produk ke Supabase.' },
+      { status: 500 }
+    );
   }
 }
-

@@ -31,10 +31,8 @@ export default function ProfilePage() {
   const [logoutModalOpen, setLogoutModalOpen] = useState(false);
 
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('brewspace_token') : null;
-    const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
-    fetch('/api/auth/me', { headers: authHeaders })
+    fetch('/api/auth/me')
       .then((res) => res.json())
       .then((data) => {
         if (!data.success || !data.user) {
@@ -46,7 +44,7 @@ export default function ProfilePage() {
       .catch(() => router.push('/'));
 
     // Fetch cashier's transactions
-    fetch('/api/pos/transactions', { headers: authHeaders })
+    fetch('/api/pos/transactions')
       .then((res) => res.json())
       .then((data) => {
         if (data.success) {
@@ -60,8 +58,6 @@ export default function ProfilePage() {
   const handleLogout = async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
-      localStorage.removeItem('brewspace_token');
-      localStorage.removeItem('brewspace_user');
       showToast('Anda telah berhasil keluar dari sistem.', 'success');
       router.push('/');
     } catch {

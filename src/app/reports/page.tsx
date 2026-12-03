@@ -30,10 +30,8 @@ export default function ReportsPage() {
   };
 
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('brewspace_token') : null;
-    const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
-    fetch('/api/auth/me', { headers: authHeaders })
+    fetch('/api/auth/me')
       .then((res) => res.json())
       .then((data) => {
         if (!data.success || !data.user) {
